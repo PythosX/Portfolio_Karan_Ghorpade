@@ -1,5 +1,5 @@
 import { google } from '@ai-sdk/google';
-import { streamText, type Message } from 'ai';
+import { convertToCoreMessages, streamText, type Message } from 'ai';
 import { z } from 'zod';
 import { SYSTEM_PROMPT } from './prompt';
 import { getContact } from './tools/getContact';
@@ -13,17 +13,11 @@ import { getSports } from './tools/getSport';
 
 export const maxDuration = 30;
 
-// The per-IP request rate is limited by the Vercel firewall rule
-// "Rate limit /api/chat per IP" (20 requests / hour). The checks below bound
-// what a single request can cost.
-
-// Same as MESSAGE_LIMIT in src/lib/fastfolio-tracking.ts: the browser stops a
-// visitor after 4 questions, the server refuses longer conversations so a
-// script cannot skip that limit.
-const MAX_USER_MESSAGES = 4;
-const MAX_MESSAGES = MAX_USER_MESSAGES * 2;
+// Cost bounds per request. Per-IP rate limiting belongs in the Vercel firewall.
+const MAX_HISTORY = 12;
 const MAX_USER_MESSAGE_CHARS = 1000;
 const MAX_OUTPUT_TOKENS = 800;
+const MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
 
 const messagesSchema = z
   .array(
@@ -38,7 +32,7 @@ const messagesSchema = z
       )
   )
   .min(1)
-  .max(MAX_MESSAGES);
+  .max(200);
 
 // Browsers always send Origin on a POST, so the real chat UI passes this check
 // on every domain of the site; bare scripts usually don't send it.
@@ -53,14 +47,7 @@ function isSameOrigin(req: Request) {
   }
 }
 
-// Set to true to turn the AI chat API back on.
-const CHAT_ENABLED: boolean = false;
-
 export async function POST(req: Request) {
-  if (!CHAT_ENABLED) {
-    return new Response('Not found', { status: 404 });
-  }
-
   if (!isSameOrigin(req)) {
     return new Response('Forbidden', { status: 403 });
   }
@@ -79,16 +66,33 @@ export async function POST(req: Request) {
     return new Response('Invalid request', { status: 400 });
   }
 
-  const messages = parsed.data;
-  if (messages.filter((m) => m.role === 'user').length > MAX_USER_MESSAGES) {
-    return new Response('Message limit reached', { status: 429 });
+  if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
+    return new Response('The chat is not set up yet: the API key is missing.', {
+      status: 500,
+    });
   }
+
+  // Keep recent turns only, starting on a user message.
+  const recent = parsed.data.slice(-MAX_HISTORY);
+  const messages = recent.slice(recent.findIndex((m) => m.role === 'user'));
 
   try {
     const result = streamText({
-      model: google('gemini-2.5-flash'),
+      model: google(MODEL),
       system: SYSTEM_PROMPT.content,
-      messages: messages as unknown as Omit<Message, 'id'>[],
+      messages: convertToCoreMessages(
+        (messages as unknown as Message[]).map((m) => ({
+          ...m,
+          // A stopped reply can leave a half-finished tool call behind.
+          parts: m.parts?.filter(
+            (p) =>
+              p.type !== 'tool-invocation' || p.toolInvocation.state === 'result'
+          ),
+          toolInvocations: m.toolInvocations?.filter(
+            (t) => t.state === 'result'
+          ),
+        }))
+      ),
       toolCallStreaming: true,
       tools: {
         getProjects,
@@ -100,15 +104,20 @@ export async function POST(req: Request) {
         getCrazy,
         getInternship,
       },
-      maxSteps: 2,
+      // One step: the tool card is the answer. A second round trip fails on
+      // Gemini 3 models because this SDK version drops thought signatures.
+      maxSteps: 1,
       maxTokens: MAX_OUTPUT_TOKENS,
     });
 
     return result.toDataStreamResponse({
-      // Never send provider errors to the browser (they include the OpenAI
-      // org id and rate-limit details); keep the detail in the logs.
+      // Keep provider details in the server logs.
       getErrorMessage: (error) => {
         console.error('[CHAT-API] stream error:', error);
+        const text = String((error as Error)?.message ?? error);
+        if (/api key/i.test(text)) return 'The chat API key is invalid.';
+        if (/quota|rate/i.test(text))
+          return 'The AI is busy right now. Try again in a minute.';
         return 'Something went wrong, try again in a moment.';
       },
     });
